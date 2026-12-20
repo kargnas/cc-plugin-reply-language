@@ -1,4 +1,4 @@
-#!/usr/bin/env -S uv run --quiet --no-project --script
+#!/usr/bin/env -S uv run --quiet --no-project --no-config --script
 # /// script
 # requires-python = ">=3.9"
 # ///

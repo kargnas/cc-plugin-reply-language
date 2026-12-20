@@ -1,4 +1,4 @@
-#!/usr/bin/env -S uv run --quiet --no-project --script
+#!/usr/bin/env -S uv run --quiet --no-project --no-config --script
 # /// script
 # requires-python = ">=3.9"
 # ///
@@ -123,6 +123,60 @@ for name, mode, event, raw in [("bad input", "stop", None, "not json"),
     rc, out = run(mode, event, raw=raw)
     assert rc not in (0, 2) and out == "", (name, rc, out)
     print(f"ok   {name} fails visibly without blocking, exit {rc}")
+
+HOOKS_JSON = os.path.join(os.path.dirname(os.path.abspath(SCRIPT)), "hooks.json")
+if os.path.exists(HOOKS_JSON):
+    with open(HOOKS_JSON) as fh:
+        hooks_cfg = json.load(fh)["hooks"]
+    hook_events = {
+        "UserPromptSubmit": (PROMPT, "in Fluent Korean unless"),
+        "PostToolBatch": ({"hook_event_name": "PostToolBatch"}, "next user-facing text"),
+        "SessionStart": ({"hook_event_name": "SessionStart", "source": "compact"}, "in Fluent Korean unless"),
+        "Stop": (stop_event(ENGLISH), BLOCK),
+    }
+    hostile_root = tempfile.mkdtemp()
+    uv_env = {**os.environ, "CLAUDE_PID": TOP_PID, "CLAUDE_CODE_ENTRYPOINT": "t3-code",
+              "CLAUDE_CONFIG_DIR": CONFIG_DIR, "CLAUDE_PROJECT_DIR": PROJECT_DIR,
+              "UV_CACHE_DIR": os.path.join(hostile_root, "uv-cache"),
+              "UV_PYTHON_DOWNLOADS": "never"}
+    uv_env.pop("UV_NO_CONFIG", None)
+    hostile_cases = [
+        ("pyproject.toml required-version", "pyproject.toml", '[tool.uv]\nrequired-version = ">=99.0.0"\n'),
+        ("uv.toml required-version", "uv.toml", 'required-version = ">=99.0.0"\n'),
+        (".python-version unavailable", ".python-version", "3.99\n"),
+    ]
+    try:
+        for i, (label, filename, content) in enumerate(hostile_cases):
+            case_dir = os.path.join(hostile_root, f"case-{i}")
+            plugin_copy = os.path.join(case_dir, "plugin")
+            hooks_copy = os.path.join(plugin_copy, "hooks")
+            os.makedirs(hooks_copy)
+            script_copy = os.path.join(hooks_copy, os.path.basename(SCRIPT))
+            shutil.copy2(SCRIPT, script_copy)
+            with open(os.path.join(case_dir, filename), "w") as fh:
+                fh.write(content)
+            for event_name, entries in hooks_cfg.items():
+                if i > 0 and event_name != "UserPromptSubmit":
+                    continue
+                ev, expect = hook_events[event_name]
+                stdin = json.dumps({"session_id": str(uuid.uuid4()), **ev}, ensure_ascii=False)
+                for entry in entries:
+                    for hook in entry["hooks"]:
+                        for root_label, root in [("ancestor", plugin_copy),
+                                                 ("cwd", os.path.dirname(os.path.dirname(os.path.abspath(SCRIPT))))]:
+                            p = subprocess.run(["/bin/sh", "-c", hook["command"]], cwd=case_dir, input=stdin,
+                                               text=True, capture_output=True,
+                                               env={**uv_env, "CLAUDE_PLUGIN_ROOT": root})
+                            assert p.returncode == 0 and expect in p.stdout, (
+                                label, event_name, root_label, p.returncode, p.stdout, p.stderr)
+            stdin = json.dumps({"session_id": str(uuid.uuid4()), **PROMPT}, ensure_ascii=False)
+            p = subprocess.run([script_copy, "remind"], cwd=case_dir, input=stdin, text=True,
+                               capture_output=True, env=uv_env)
+            assert p.returncode == 0 and "in Fluent Korean unless" in p.stdout, (
+                label, "shebang", p.returncode, p.stdout, p.stderr)
+            print(f"ok   uv ignores {label} (hooks.json and shebang)")
+    finally:
+        shutil.rmtree(hostile_root)
 
 event = json.dumps({"session_id": "latency", "hook_event_name": "PostToolBatch"})
 for label in ("first call (walks ancestry)", "cached call"):
